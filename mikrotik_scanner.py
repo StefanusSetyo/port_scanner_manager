@@ -224,7 +224,7 @@ class SecurityNotificationDialog(tk.Toplevel):
     }
 
     def __init__(self, parent, title, action_desc, findings, confirm_label="OK, Lanjutkan", 
-                 extra_warning=None, on_confirm=None, on_cancel=None):
+                 extra_warning=None, on_confirm=None, on_cancel=None, tampilkan_batal=True):
         super().__init__(parent)
         self.title(title)
         self.resizable(True, True)
@@ -273,12 +273,14 @@ class SecurityNotificationDialog(tk.Toplevel):
         bingkai_tombol = tk.Frame(self, bg=warna_latar_panel, pady=10)
         bingkai_tombol.pack(fill="x", side="bottom")
 
-        tk.Button(
-            bingkai_tombol, text="❌ Batal",
-            font=("Segoe UI", 10, "bold"), bg="#636e72", fg="white",
-            relief="flat", padx=20, pady=6,
-            command=self._batalkan
-        ).pack(side="right", padx=(5, 15))
+        # Tombol Batal hanya ditampilkan jika tampilkan_batal=True
+        if tampilkan_batal:
+            tk.Button(
+                bingkai_tombol, text="❌ Batal",
+                font=("Segoe UI", 10, "bold"), bg="#636e72", fg="white",
+                relief="flat", padx=20, pady=6,
+                command=self._batalkan
+            ).pack(side="right", padx=(5, 15))
 
         tk.Button(
             bingkai_tombol, text=confirm_label,
@@ -387,11 +389,7 @@ class SecurityNotificationDialog(tk.Toplevel):
 
 def tampilkan_dialog_keamanan(parent, title, action_desc, daftar_port,
                                confirm_label="OK, Lanjutkan", extra_warning=None,
-                               on_confirm=None, on_cancel=None):
-    """
-    Membuat dialog keamanan secara LANGSUNG (bukan via after()).
-    Hanya boleh dipanggil dari main thread Tkinter.
-    """
+                               on_confirm=None, on_cancel=None, tampilkan_batal=True):
     daftar_temuan = analyze_port_risks(daftar_port)
     SecurityNotificationDialog(
         parent, title, action_desc, daftar_temuan,
@@ -399,6 +397,7 @@ def tampilkan_dialog_keamanan(parent, title, action_desc, daftar_port,
         extra_warning=extra_warning,
         on_confirm=on_confirm,
         on_cancel=on_cancel,
+        tampilkan_batal=tampilkan_batal,
     )
 
 # ─────────────────────────────────────────────────────────────────
@@ -527,16 +526,6 @@ class MikroTikScannerGUI:
 
     # ── Dialog guard: mencegah dua dialog terbuka bersamaan ──────
     def _buka_dialog_keamanan(self, **kwargs):
-        """
-        Wrapper aman untuk membuka SecurityNotificationDialog.
-
-        FIX: Mencegah crash akibat dua dialog Toplevel dibuat secara
-        bersamaan di Linux (dapat terjadi jika pengguna klik cepat
-        atau jika after() callback tumpang tindih).
-
-        on_confirm dan on_cancel di-wrap agar _dialog_aktif
-        di-reset setelah dialog ditutup.
-        """
         if self._dialog_aktif:
             return
         self._dialog_aktif = True
@@ -566,10 +555,21 @@ class MikroTikScannerGUI:
         main_frame.pack(fill="both", expand=True)
 
         title_frame = ttk.Frame(main_frame)
-        title_frame.pack(fill="x", pady=(0, 15))
+        title_frame.pack(fill="x", pady=(0, 8))
         ttk.Label(title_frame, text="🔐 MikroTik Port Scanner & Manager",
                   font=('Segoe UI', 16, 'bold'), background=self.bg,
                   foreground=self.primary).pack()
+
+        # Label status koneksi — diperbarui otomatis setiap kali login berhasil atau gagal
+        self.label_status_koneksi = ttk.Label(
+            title_frame,
+            text="⚪ Belum terhubung ke perangkat",
+            font=('Segoe UI', 9),
+            background=self.bg,
+            foreground='#636e72'
+        )
+        self.label_status_koneksi.pack(pady=(2, 0))
+
         ttk.Separator(main_frame, orient='horizontal').pack(fill='x', pady=(0, 10))
 
         input_frame = ttk.LabelFrame(
@@ -760,6 +760,10 @@ class MikroTikScannerGUI:
 
         self.log(f"🔑 Mencoba login ke {alamat_ip}:{nomor_port_api}...")
 
+        # Reset koneksi lama sebelum mencoba login baru agar tidak ada
+        # sisa data atau koneksi lama yang bocor ke sesi berikutnya
+        self.api = None
+
         def proses_login():
             try:
                 pool_koneksi = routeros_api.RouterOsApiPool(
@@ -770,9 +774,28 @@ class MikroTikScannerGUI:
                 nama_router = objek_api.get_resource('/system/identity').get()[0]['name']
 
                 def tampilkan_sukses():
-                    self.api = objek_api
-                    self.log(f"✅ BERHASIL LOGIN! Router: {nama_router}")
-                    messagebox.showinfo("Sukses", f"Terhubung ke {nama_router}")
+                    # Tutup koneksi lama jika ada sebelum menyimpan yang baru
+                    if self.api:
+                        try:
+                            self.api.get_resource('/quit')
+                        except Exception:
+                            pass
+
+                    self.api  = objek_api
+                    self.host = alamat_ip
+
+                    # Perbarui label status koneksi di header
+                    self.label_status_koneksi.config(
+                        text=f"🟢 Terhubung ke {nama_router}  ({alamat_ip})",
+                        foreground='#27ae60'
+                    )
+
+                    self.log(f"✅ BERHASIL LOGIN! Router: {nama_router} ({alamat_ip})")
+                    self.log("🔄 Memuat daftar service...")
+
+                    # Otomatis tampilkan service perangkat yang baru login
+                    # tanpa perlu klik tombol 'Lihat Service' secara manual
+                    self.tampilkan_daftar_service()
 
                 self.root.after(0, tampilkan_sukses)
             except Exception as error:
@@ -781,6 +804,10 @@ class MikroTikScannerGUI:
                     pesan_error = pesan_error.replace(kata_sandi, '********')
 
                 def tampilkan_error(pesan=pesan_error):
+                    self.label_status_koneksi.config(
+                        text=f"🔴 Gagal terhubung ke {alamat_ip}",
+                        foreground='#e74c3c'
+                    )
                     self.log(f"❌ Gagal login: {pesan}")
                     messagebox.showerror("Gagal Login", pesan)
 
@@ -803,8 +830,6 @@ class MikroTikScannerGUI:
         return sorted(kumpulan_port)
 
     def hentikan_scan(self):
-        """Memberi sinyal kepada thread scan untuk berhenti.
-        Thread akan menyelesaikan port yang sedang diproses lalu berhenti."""
         if not self.scanning_in_progress:
             return
         self.scan_dibatalkan = True
@@ -1034,11 +1059,6 @@ class MikroTikScannerGUI:
 
     # ===================== AKSI LAIN =====================
     def tampilkan_analisis_keamanan(self):
-        """
-        Buka dialog analisis keamanan.
-        FIX: Dipanggil LANGSUNG dari event handler tombol (main thread),
-        bukan dari after() callback — sehingga tidak ada nested scheduling.
-        """
         if not self.last_scan_result:
             messagebox.showinfo("Info", "Belum ada hasil scan.\nLakukan scan port terlebih dahulu.")
             return
@@ -1057,28 +1077,43 @@ class MikroTikScannerGUI:
             title="🛡️ Analisis Keamanan -- Hasil Scan",
             action_desc=deskripsi_aksi,
             daftar_port=daftar_nomor_port,
-            confirm_label="Tutup",
+            confirm_label="✅ Tutup",
+            tampilkan_batal=False,
             on_confirm=None,
             on_cancel=None,
         )
 
     def tampilkan_daftar_service(self):
+        """Mengambil dan menampilkan daftar service MikroTik beserta status aktif/nonaktifnya.
+        Dipanggil otomatis setelah login berhasil, dan bisa dipanggil manual lewat tombol."""
         if not self.api:
             messagebox.showwarning("Peringatan", "Login dulu untuk melihat service MikroTik.")
             return
 
+        # Simpan referensi api saat ini ke variabel lokal agar thread
+        # menggunakan koneksi yang benar meski self.api berubah di tengah jalan
+        api_saat_ini = self.api
+
         def ambil_data_service():
             try:
-                daftar_service = self.api.get_resource('/ip/service').get()
+                resource_service = api_saat_ini.get_resource('/ip/service')
+                daftar_service   = resource_service.get()
 
                 def tampilkan_ke_output():
                     self.output.delete(1.0, tk.END)
                     self.log("📋 STATUS SERVICE MIKROTIK:")
+                    self.log("-" * 40)
+                    jumlah_aktif = 0
                     for service in daftar_service:
-                        nama_service = service.get('name')
-                        nomor_port   = service.get('port')
-                        status_aktif = "DISABLED" if service.get('disabled') == 'true' else "ENABLED"
+                        nama_service = service.get('name', '-')
+                        nomor_port   = service.get('port', '-')
+                        sedang_mati  = service.get('disabled') == 'true'
+                        status_aktif = "❌ DISABLED" if sedang_mati else "✅ ENABLED"
+                        if not sedang_mati:
+                            jumlah_aktif += 1
                         self.log(f"   {nama_service:12} port {nomor_port:5} → {status_aktif}")
+                    self.log("-" * 40)
+                    self.log(f"   Total: {len(daftar_service)} service, {jumlah_aktif} aktif")
 
                 self.root.after(0, tampilkan_ke_output)
             except Exception as error:
